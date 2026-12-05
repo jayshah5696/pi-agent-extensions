@@ -84,5 +84,8 @@
   },
   "dependencies": {
     "acorn": "^8.16.0"
+  },
+  "overrides": {
+    "minimatch": "11.0.10"
   }
 }

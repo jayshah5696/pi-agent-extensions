@@ -10,7 +10,7 @@ import cwdHistory from "../extensions/cwd-history/index.js";
 type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
 type EditorFactory = NonNullable<Parameters<ExtensionContext["ui"]["setEditorComponent"]>[0]>;
 
-function createHarness() {
+function createHarness(options: { base?: EditorFactory; branch?: unknown[] } = {}) {
 	const handlers = new Map<string, Handler>();
 	cwdHistory({
 		on: (name: string, handler: Handler) => handlers.set(name, handler),
@@ -22,16 +22,17 @@ function createHarness() {
 	let installs = 0;
 	let text = "";
 	let onGetText = () => {};
-	let editorFactory: EditorFactory | undefined;
+	let editorFactory: EditorFactory | undefined = options.base;
+	const defaultBranch = [{ type: "message", message: {
+		role: "user", timestamp: 2, content: [{ type: "text", text: "current prompt" }],
+	} }];
 	const ctx = {
 		mode: "tui",
 		hasUI: true,
 		cwd: "/cwd-history-test",
 		sessionManager: {
 			getSessionFile: () => undefined,
-			getBranch: () => [{ type: "message", message: {
-				role: "user", timestamp: 2, content: [{ type: "text", text: "current prompt" }],
-			} }],
+			getBranch: () => options.branch ?? defaultBranch,
 		},
 		get ui() {
 			uiReads++;
@@ -41,6 +42,8 @@ function createHarness() {
 					editorFactory = factory;
 					installs++;
 				},
+				// Pi hands back whatever factory is installed now, or undefined when none is.
+				getEditorComponent: () => editorFactory,
 				getEditorText: () => { onGetText(); return text; },
 			};
 		},
@@ -52,6 +55,11 @@ function createHarness() {
 		makeStale: () => { stale = true; },
 		setText: (value: string) => { text = value; },
 		onGetText: (callback: () => void) => { onGetText = callback; },
+		// Mimic a composing extension that wraps the currently installed factory.
+		wrapCurrentFactory: (wrapper: (inner: EditorFactory) => EditorFactory) => {
+			assert.ok(editorFactory);
+			editorFactory = wrapper(editorFactory);
+		},
 		createEditor: () => {
 			assert.ok(editorFactory);
 			const identity = (text: string) => text;
@@ -143,6 +151,92 @@ describe("cwd-history extension", () => {
 			}
 		});
 	}
+
+	async function setupPreviousPrompt(t: TestContext) {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "cwd-history-compose-"));
+		t.after(() => fs.rm(home, { recursive: true, force: true }));
+		t.mock.method(os, "homedir", () => home);
+		const sessionDir = path.join(home, ".pi", "agent", "sessions", "--cwd-history-test--");
+		await fs.mkdir(sessionDir, { recursive: true });
+		await fs.writeFile(path.join(sessionDir, "previous.jsonl"), JSON.stringify({
+			type: "message", message: {
+				role: "user", timestamp: 1, content: [{ type: "text", text: "previous prompt" }],
+			},
+		}) + "\n");
+		const readdir = fs.readdir;
+		let release!: () => void;
+		const pending = new Promise<void>((resolve) => { release = resolve; });
+		t.mock.method(fs, "readdir", async () => {
+			await pending;
+			return readdir(sessionDir, { withFileTypes: true });
+		});
+		return { release };
+	}
+
+	function createForeignEditor() {
+		const seeded: string[] = [];
+		const editor = {
+			addToHistory: (text: string) => seeded.push(text),
+			handleInput: () => {},
+			getText: () => "",
+		};
+		let baseCalls = 0;
+		const base: EditorFactory = () => {
+			baseCalls++;
+			return editor as unknown as ReturnType<EditorFactory>;
+		};
+		return { seeded, base, editor, get baseCalls() { return baseCalls; } };
+	}
+
+	it("keeps the editor another extension installed and only seeds its history", { timeout: 5_000 }, async (t) => {
+		const { release } = await setupPreviousPrompt(t);
+		const foreign = createForeignEditor();
+		const harness = createHarness({ base: foreign.base });
+		harness.start();
+		const checkedText = new Promise<void>((resolve) => harness.onGetText(resolve));
+		release();
+		await checkedText;
+		await setImmediate();
+
+		assert.equal(harness.installs, 2, "late history still reinstalls the composed factory");
+		const editor = harness.createEditor();
+		assert.equal(editor, foreign.editor, "the editor another extension installed stays mounted");
+		assert.equal(foreign.baseCalls, 1, "the base editor is constructed once per mount");
+		assert.deepEqual(foreign.seeded, ["previous prompt", "current prompt"]);
+	});
+
+	it("seeds exactly once when a composing extension stacks between the two installs", { timeout: 5_000 }, async (t) => {
+		const { release } = await setupPreviousPrompt(t);
+		const foreign = createForeignEditor();
+		const harness = createHarness({ base: foreign.base });
+		harness.start();
+		// A composing extension loads after us, wrapping our factory and returning a
+		// decorator object instead of the inner editor instance.
+		harness.wrapCurrentFactory((inner) => (tui, theme, keybindings) => {
+			const innerEditor = inner(tui, theme, keybindings) as { addToHistory?: (text: string) => void };
+			return {
+				addToHistory: (text: string) => innerEditor.addToHistory?.(text),
+				handleInput: () => {},
+				getText: () => "",
+			} as unknown as ReturnType<EditorFactory>;
+		});
+		const checkedText = new Promise<void>((resolve) => harness.onGetText(resolve));
+		release();
+		await checkedText;
+		await setImmediate();
+
+		assert.equal(harness.installs, 2);
+		harness.createEditor();
+		assert.deepEqual(foreign.seeded, ["previous prompt", "current prompt"], "no duplicate entries through nested factories");
+	});
+
+	it("never installs the editor when there is no history to seed", async (t) => {
+		t.mock.method(fs, "readdir", async () => []);
+		const harness = createHarness({ branch: [] });
+		harness.start();
+		await setImmediate();
+		assert.equal(harness.installs, 0, "an empty session leaves the default editor untouched");
+	});
 
 	it("does not access the old context after shutdown", async (t) => {
 		const { release } = deferHistoryRead(t);

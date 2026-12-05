@@ -5,6 +5,7 @@ All notable changes to this project are documented here. Release dates match the
 ## [Unreleased]
 
 ### Fixed
+- Fixed `cwd-history` replacing the prompt editor installed by another extension instead of composing with it, which silently unmounted the other editor's key handling and styling (#64, reported by @sunbird89629). It now seeds history into the editor returned by the previously installed factory and returns it unchanged. The bash-mode and thinking-level border tint still applies only when `cwd-history` installs its own editor, and a fresh session with no prompts leaves the editor untouched.
 - Fixed `/context-simple` listing loaded extensions as `<unknown>` and failing to locate skill directories on current Pi, which exposes command provenance as `sourceInfo.path` instead of a top-level `path`. The legacy `path` field is still used as a fallback.
 
 ## [0.5.6] - 2026-10-16
