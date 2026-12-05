@@ -185,24 +185,88 @@ function historiesMatch(a: PromptEntry[], b: PromptEntry[]): boolean {
 	return true;
 }
 
-function setEditorHistory(pi: ExtensionAPI, ctx: ExtensionContext, history: PromptEntry[]) {
-	ctx.ui.setEditorComponent((tui, theme, keybindings) => {
-		const editor = new HistoryEditor(tui, theme, keybindings);
-		const borderColor = (text: string) => {
-			const isBashMode = editor.getText().trimStart().startsWith("!");
-			const colorFn = isBashMode
-				? ctx.ui.theme.getBashModeBorderColor()
-				: ctx.ui.theme.getThinkingBorderColor(pi.getThinkingLevel());
-			return colorFn(text);
-		};
+type EditorFactory = NonNullable<Parameters<ExtensionContext["ui"]["setEditorComponent"]>[0]>;
 
-		editor.borderColor = borderColor;
-		editor.lockBorderColor();
-		for (const prompt of history) {
-			editor.addToHistory?.(prompt.text);
+/** Mutable per-session seeding state shared by every factory of one session. */
+interface SessionSeedState {
+	loadId: number;
+	history: PromptEntry[];
+}
+
+/** Our factory -> the factory it composes, so a later install unwraps instead of nesting. */
+const baseByFactory = new WeakMap<EditorFactory, EditorFactory | undefined>();
+/** One synchronous frame per nested factory invocation; seeding once marks the whole chain. */
+const seedFrames: boolean[] = [];
+/** Singleton editors already seeded with a given history list are not seeded again. */
+const lastSeededHistory = new WeakMap<object, PromptEntry[]>();
+
+function createOwnedEditor(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	tui: Parameters<EditorFactory>[0],
+	theme: Parameters<EditorFactory>[1],
+	keybindings: Parameters<EditorFactory>[2],
+) {
+	const editor = new HistoryEditor(tui, theme, keybindings);
+	const borderColor = (text: string) => {
+		const isBashMode = editor.getText().trimStart().startsWith("!");
+		const colorFn = isBashMode
+			? ctx.ui.theme.getBashModeBorderColor()
+			: ctx.ui.theme.getThinkingBorderColor(pi.getThinkingLevel());
+		return colorFn(text);
+	};
+
+	editor.borderColor = borderColor;
+	editor.lockBorderColor();
+	return editor;
+}
+
+/**
+ * Compose with the editor factory installed before us: seed its editor's history
+ * and return it unchanged, so its key handling and styling stay mounted. Pi wires
+ * submit, shortcuts, and autocomplete onto the returned instance, so wrapping or
+ * subclassing the foreign editor would break it.
+ */
+function createSeedingFactory(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	base: EditorFactory | undefined,
+	state: SessionSeedState,
+): EditorFactory {
+	const factory: EditorFactory = (tui, theme, keybindings) => {
+		seedFrames.push(false);
+		try {
+			const editor = base
+				? base(tui, theme, keybindings)
+				: createOwnedEditor(pi, ctx, tui, theme, keybindings);
+			const frameIndex = seedFrames.length - 1;
+			if (state.loadId === loadCounter && !seedFrames[frameIndex]) {
+				// A composing extension can nest several of our factories in one chain;
+				// whichever runs innermost seeds once for all of them.
+				if (lastSeededHistory.get(editor) !== state.history) {
+					for (const prompt of state.history) {
+						(editor as { addToHistory?: (text: string) => void }).addToHistory?.(prompt.text);
+					}
+					lastSeededHistory.set(editor, state.history);
+				}
+				for (let i = 0; i < seedFrames.length; i += 1) seedFrames[i] = true;
+			}
+			return editor;
+		} finally {
+			seedFrames.pop();
 		}
-		return editor;
-	});
+	};
+	baseByFactory.set(factory, base);
+	return factory;
+}
+
+function installEditorFactory(pi: ExtensionAPI, ctx: ExtensionContext, state: SessionSeedState) {
+	const installed = typeof ctx.ui.getEditorComponent === "function" ? ctx.ui.getEditorComponent() : undefined;
+	// After the first install Pi hands back our own factory. Unwrap it to the original
+	// base so the replacement composes the same editor instead of nesting ours in ours.
+	const base = installed && baseByFactory.has(installed) ? baseByFactory.get(installed) : installed;
+	const factory = createSeedingFactory(pi, ctx, base, state);
+	ctx.ui.setEditorComponent(factory);
 }
 
 function applyEditorWithHistory(pi: ExtensionAPI, ctx: ExtensionContext) {
@@ -216,7 +280,12 @@ function applyEditorWithHistory(pi: ExtensionAPI, ctx: ExtensionContext) {
 
 	const currentLoad = ++loadCounter;
 	const initialText = ctx.ui.getEditorText();
-	setEditorHistory(pi, ctx, immediateHistory);
+	const state: SessionSeedState = { loadId: currentLoad, history: immediateHistory };
+	// A fresh session has no prompts to seed yet; skip the install and leave the
+	// editor untouched unless the asynchronous load finds previous prompts.
+	if (immediateHistory.length > 0) {
+		installEditorFactory(pi, ctx, state);
+	}
 
 	// Keep plain data, not a context lookup, across the asynchronous load.
 	const cwd = ctx.cwd;
@@ -227,7 +296,10 @@ function applyEditorWithHistory(pi: ExtensionAPI, ctx: ExtensionContext) {
 			if (ctx.ui.getEditorText() !== initialText) return;
 			const history = buildHistoryList(currentPrompts, previousPrompts);
 			if (historiesMatch(history, immediateHistory)) return;
-			setEditorHistory(pi, ctx, history);
+			// Update the shared state before reinstalling so factories already trapped
+			// inside a composing extension seed the full history, not the initial one.
+			state.history = history;
+			installEditorFactory(pi, ctx, state);
 		} catch {
 			// A late history update must not terminate Pi if its context was replaced.
 		}
