@@ -54,6 +54,9 @@ export default async function () {
 		env: {
 			...process.env,
 			HOME: home,
+			// Pi warns on stderr when no provider key exists (always true in CI).
+			// A dummy key keeps the warning deterministic; offline mode never uses it.
+			ANTHROPIC_API_KEY: "cwd-history-test-dummy-key",
 			PI_CODING_AGENT_DIR: path.join(home, ".pi", "agent"),
 			CWD_HISTORY_TEST_DIR: path.join(home, ".pi", "agent", "sessions", `--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`),
 		},
